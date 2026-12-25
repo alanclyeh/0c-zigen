@@ -1,4 +1,4 @@
-// 0c-zigen-eval 量倉頡與速成的選字正確率，以及倉頡打錯一碼時猜回原字的比例。
+// 0c-zigen-eval 量倉頡與速成的選字正確率，以及倉頡打錯一碼時，依字頻與依前文猜回原字的比例。
 //
 //	go run ./cmd/0c-zigen-eval -ime <0c-ime 原始碼套件> 句子.txt...
 //
@@ -7,6 +7,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"flag"
 	"fmt"
 	"log"
@@ -59,7 +60,7 @@ func main() {
 	lambda := flag.Float64("lambda", .9, "bigram 的權重")
 	beam := flag.Int("beam", 20, "每個位置保留的路徑數")
 	errs := flag.String("errors", "", "把速成選錯的句子寫到這個檔（正確、Tab、結果）")
-	typos := flag.Int("typos", 20000, "模擬打錯一碼的次數，0 不做")
+	typos := flag.Int("typos", 20000, "依字頻抽字模擬打錯一碼的次數，0 不做；句子檔另外逐字模擬")
 	flag.Parse()
 	if *ime == "" {
 		log.Fatal("要指定 -ime")
@@ -102,6 +103,7 @@ func main() {
 		{"倉頡", cangjie, decode.New(model, words, cangjie.Codes, *lambda, *beam)},
 		{"速成", quick, decode.New(model, words, quick.Codes, *lambda, *beam)},
 	}
+	next := decode.NewContext(model, words, *lambda)
 	for _, path := range flag.Args() {
 		sents, skipped := sentences(path, cangjie)
 		fmt.Printf("\n%s：%d 句；另有 %d 句含碼表沒有的字，不計\n", filepath.Base(path), len(sents), skipped)
@@ -121,6 +123,7 @@ func main() {
 				}
 			}
 		}
+		context(cangjie, next, of, sents)
 	}
 	if *typos > 0 {
 		guess(cangjie, freq, *typos)
@@ -204,6 +207,104 @@ func one(d *decode.Decoder, t *table.Table, want []rune, r *result) {
 			break
 		}
 	}
+}
+
+// order 是一種排序的成績：原字排第一、前五個的次數。
+type order struct{ first, five int }
+
+func (o *order) add(at int) {
+	if at == 0 {
+		o.first++
+	}
+	if at >= 0 && at < 5 {
+		o.five++
+	}
+}
+
+// context 比較倉頡依字頻與依前文排序：每個字隨機打錯一碼後的猜測，以及同碼字。種子固定，結果可重現。
+func context(t *table.Table, c *decode.Context, freq func(rune) float64, sents []string) {
+	type part struct {
+		typos, shared, chars  int
+		guess, same           [2]order // 依字頻、依前文
+		guessWon, guessLost   int
+		sharedWon, sharedLost int
+	}
+	n := runtime.GOMAXPROCS(0)
+	parts := make([]part, n)
+	var wg sync.WaitGroup
+	for w := range n {
+		wg.Go(func() {
+			p := &parts[w]
+			for i := w; i < len(sents); i += n {
+				rng := rand.New(rand.NewPCG(1, uint64(i)))
+				want := []rune(sents[i])
+				for j, r := range want {
+					p.chars++
+					code := t.Codes[r][0]
+					next := c.Next(want[:j])
+					if rs := t.Chars[code]; len(rs) > 1 {
+						p.shared++
+						a := slices.Index(rs, r)
+						b := slices.Index(byScore(rs, next), r)
+						p.same[0].add(a)
+						p.same[1].add(b)
+						if a != 0 && b == 0 {
+							p.sharedWon++
+						}
+						if a == 0 && b != 0 {
+							p.sharedLost++
+						}
+					}
+					if len(code) == 1 {
+						continue
+					}
+					near := table.Near(code)
+					typo := near[rng.IntN(len(near))]
+					p.typos++
+					a := slices.Index(t.Guess(typo, freq), r)
+					b := slices.Index(t.Guess(typo, next), r)
+					p.guess[0].add(a)
+					p.guess[1].add(b)
+					if a != 0 && b == 0 {
+						p.guessWon++
+					}
+					if a == 0 && b != 0 {
+						p.guessLost++
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	var all part
+	for _, p := range parts {
+		all.typos += p.typos
+		all.shared += p.shared
+		all.chars += p.chars
+		for k := range 2 {
+			all.guess[k].first += p.guess[k].first
+			all.guess[k].five += p.guess[k].five
+			all.same[k].first += p.same[k].first
+			all.same[k].five += p.same[k].five
+		}
+		all.guessWon += p.guessWon
+		all.guessLost += p.guessLost
+		all.sharedWon += p.sharedWon
+		all.sharedLost += p.sharedLost
+	}
+	line := func(name string, n int, o [2]order, won, lost int) {
+		p := func(x int) float64 { return 100 * float64(x) / float64(n) }
+		fmt.Printf("%s %d 次：排第一 字頻 %.2f%%、前文 %.2f%%｜前五 字頻 %.2f%%、前文 %.2f%%｜改對 %d、改錯 %d\n",
+			name, n, p(o[0].first), p(o[1].first), p(o[0].five), p(o[1].five), won, lost)
+	}
+	line("倉頡打錯一碼", all.typos, all.guess, all.guessWon, all.guessLost)
+	line(fmt.Sprintf("倉頡同碼字（全部 %d 字中）", all.chars), all.shared, all.same, all.sharedWon, all.sharedLost)
+}
+
+func byScore(rs []rune, score func(rune) float64) []rune {
+	rs = slices.Clone(rs)
+	slices.SortStableFunc(rs, func(a, b rune) int { return cmp.Compare(score(b), score(a)) })
+	return rs
 }
 
 // guess 依字頻抽字，隨機打錯一碼，看原字排在猜測的第幾個。種子固定，結果可重現。
