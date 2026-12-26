@@ -1,4 +1,4 @@
-// 0c-zigen-rank 比較倉頡候選字依字頻與依前文排序的成績，每個文字檔一列，輸出 Markdown 表格。
+// 0c-zigen-rank 比較倉頡候選字依字頻與依前文排序的成績，再量打到一半先猜字能少按幾鍵，輸出 Markdown 表格。
 //
 //	go run ./cmd/0c-zigen-rank -ime <0c-ime 原始碼套件> 文章.txt...
 //
@@ -79,6 +79,7 @@ func main() {
 	log.SetFlags(0)
 	ime := flag.String("ime", "", "0c-ime 原始碼套件解開後的目錄（要有 assets/data/lm.bin 與 data/lexicon）")
 	tab := flag.String("table", "tables/cangjie3.tsv", "倉頡碼表")
+	sample := flag.Int("ahead", 5000, "每篇文章最多抽幾個字量打到一半先猜字，0 不做")
 	flag.Parse()
 	if *ime == "" || flag.NArg() == 0 {
 		log.Fatal("用法：0c-zigen-rank -ime <0c-ime 原始碼套件> 文章.txt...")
@@ -98,6 +99,7 @@ func main() {
 
 	fmt.Println("| 文章 | 全部字數 | 項目 | 次數 | 排第一：字頻 | 排第一：前文 | 前五個：字頻 | 前五個：前文 | 改對 | 改錯 |")
 	fmt.Println("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|")
+	var guessed []string
 	for _, path := range flag.Args() {
 		f, err := os.Open(path)
 		check(err)
@@ -111,6 +113,14 @@ func main() {
 		name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 		fmt.Println(row(name, r.chars, "猜錯碼", r.typo))
 		fmt.Println(row(name, r.chars, "同碼字", r.same))
+		if *sample > 0 {
+			guessed = append(guessed, aheadRow(name, ahead(t, context, sents, *sample)))
+		}
+	}
+	if len(guessed) > 0 {
+		fmt.Println("\n| 文章 | 先猜字：抽樣字數 | 每字按鍵：不猜 | 每字按鍵：選猜字 | 每字按鍵：只按標示的 Tab | 打一碼就列出 | 打兩碼就列出 | 每百字標示 | 標示猜對 |")
+		fmt.Println("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+		fmt.Println(strings.Join(guessed, "\n"))
 	}
 }
 
@@ -175,6 +185,103 @@ func one(t *table.Table, next, freq func(rune) float64, r rune, rng *rand.Rand, 
 		typo := near[rng.IntN(len(near))]
 		out.typo.add(slices.Index(t.Guess(typo, freq), r), slices.Index(t.Guess(typo, next), r))
 	}
+}
+
+// hints 是打到一半先猜字的成績。
+type hints struct {
+	n                 int
+	plain, pick, tab  int    // 按鍵數：不猜、選列出的猜字、只在有標示時按 Tab
+	codes, listed     [2]int // 打一碼、兩碼時還沒打完的字數，與其中已經列出來的
+	marks, rightMarks int    // 只按 Tab 時看到的標示，與其中猜對的
+}
+
+func (h *hints) merge(o hints) {
+	h.n += o.n
+	h.plain += o.plain
+	h.pick += o.pick
+	h.tab += o.tab
+	for i := range h.codes {
+		h.codes[i] += o.codes[i]
+		h.listed[i] += o.listed[i]
+	}
+	h.marks += o.marks
+	h.rightMarks += o.rightMarks
+}
+
+func aheadRow(name string, h hints) string {
+	per := func(x, n int, format string, scale float64) string {
+		if n == 0 {
+			return "–"
+		}
+		return fmt.Sprintf(format, scale*float64(x)/float64(n))
+	}
+	return fmt.Sprintf("| %s | %d | %s | %s | %s | %s | %s | %s | %s |", name, h.n,
+		per(h.plain, h.n, "%.2f", 1), per(h.pick, h.n, "%.2f", 1), per(h.tab, h.n, "%.2f", 1),
+		per(h.listed[0], h.codes[0], "%.1f%%", 100), per(h.listed[1], h.codes[1], "%.1f%%", 100),
+		per(h.marks, h.n, "%.1f", 100), per(h.rightMarks, h.marks, "%.1f%%", 100))
+}
+
+// ahead 從 sents 平均抽最多 sample 個字，量打到一半先猜字。假設前文與碼都打對、用最短的碼，要的字一出現就選。
+func ahead(t *table.Table, c *decode.Context, sents []string, sample int) hints {
+	type spot struct {
+		left []rune
+		want rune
+	}
+	var spots []spot
+	for _, s := range sents {
+		rs := []rune(s)
+		for i := range rs {
+			spots = append(spots, spot{rs[:i], rs[i]})
+		}
+	}
+	step := max(1, (len(spots)+sample-1)/sample)
+	n := runtime.GOMAXPROCS(0)
+	parts := make([]hints, n)
+	var wg sync.WaitGroup
+	for w := range n {
+		wg.Go(func() {
+			for i := w * step; i < len(spots); i += n * step {
+				typeAhead(t, c.Next(spots[i].left), spots[i].want, &parts[w])
+			}
+		})
+	}
+	wg.Wait()
+	var all hints
+	for _, p := range parts {
+		all.merge(p)
+	}
+	return all
+}
+
+// typeAhead 一碼一碼打出 r。同碼的字最多 6 個，加上猜字不超過一頁 9 個，所以選字都算一鍵。
+func typeAhead(t *table.Table, next func(rune) float64, r rune, out *hints) {
+	code := t.Codes[r][0]
+	plain := len(code) + 1
+	pick, tab := plain, plain
+	for n := 1; n <= len(code); n++ {
+		guesses, sure := t.Ahead(code[:n], next)
+		at := slices.Index(guesses, r)
+		if n < len(code) && n <= len(out.codes) {
+			out.codes[n-1]++
+			if at >= 0 {
+				out.listed[n-1]++
+			}
+		}
+		if at >= 0 {
+			pick = min(pick, n+1)
+		}
+		if sure && tab == plain {
+			out.marks++
+			if at == 0 {
+				out.rightMarks++
+				tab = n + 1
+			}
+		}
+	}
+	out.n++
+	out.plain += plain
+	out.pick += pick
+	out.tab += tab
 }
 
 // sentences 切出漢字句子。含碼表沒有的字的句子不收，只算進 skipped。

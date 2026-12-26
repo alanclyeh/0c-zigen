@@ -129,3 +129,70 @@ func TestLoadWords(t *testing.T) {
 		t.Errorf("得到 %q，要 %q", got, want)
 	}
 }
+
+// aheadTable：a 是「日」的碼；前文是「丙」時「乙」最可能，其餘時候「甲」最可能，「戊」最不可能。
+func aheadTable(t *testing.T) (*table.Table, *decode.Context) {
+	tab, err := table.Read(strings.NewReader("a\t日\nabcd\t甲\nabd\t乙\nace\t丁\nafg\t戊\nm\t丙\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := lm.NewMem()
+	m.SetUni("甲", .8)
+	m.SetUni("乙", .1)
+	m.SetUni("日", .01)
+	m.SetUni("丁", .005)
+	m.SetUni("戊", .001)
+	m.SetUni("丙", .01)
+	m.SetBi("丙", "乙", .9)
+	words := []string{"甲", "乙", "丙", "丁", "戊", "日"}
+	return tab, decode.NewContext(m, words, .9)
+}
+
+func TestAheadCountsKeysAndMarks(t *testing.T) {
+	tab, c := aheadTable(t)
+	const times = 50 // 句數要遠多於 CPU 數，漏掉任何一句都看得出來
+	for _, x := range []struct {
+		name, sent string
+		want       hints
+	}{
+		// a 之後「日」在 1、「甲」在 2：按 2 或 Tab 共兩鍵，不猜要五鍵。
+		{"第一碼就猜對", "甲", hints{n: times, plain: 5 * times, pick: 2 * times, tab: 2 * times,
+			codes: [2]int{times, times}, listed: [2]int{times, times}, marks: times, rightMarks: times}},
+		// 「乙」排在猜字第二，數字選得到；a、ab 都標示「甲」，打完 abd 才沒有。
+		{"標示猜錯", "乙", hints{n: times, plain: 4 * times, pick: 2 * times, tab: 4 * times,
+			codes: [2]int{times, times}, listed: [2]int{times, times}, marks: 2 * times}},
+		// a 的前三個是甲、乙、丁，沒有「戊」；af 只剩「戊」。
+		{"第二碼才列出", "戊", hints{n: times, plain: 4 * times, pick: 3 * times, tab: 3 * times,
+			codes: [2]int{times, times}, listed: [2]int{0, times}, marks: 2 * times, rightMarks: times}},
+		// 「丙」只有一碼，沒有猜字；接著的「乙」依前文排第一。
+		{"依前文", "丙乙", hints{n: 2 * times, plain: 6 * times, pick: 4 * times, tab: 4 * times,
+			codes: [2]int{times, times}, listed: [2]int{times, times}, marks: times, rightMarks: times}},
+		// 打 a 就是「日」，但標示的是「甲」。
+		{"碼打完時的標示也算", "日", hints{n: times, plain: 2 * times, pick: 2 * times, tab: 2 * times, marks: times}},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			if got := ahead(tab, c, slices.Repeat([]string{x.sent}, times), 1000); got != x.want {
+				t.Errorf("得到 %+v，要 %+v", got, x.want)
+			}
+		})
+	}
+}
+
+func TestAheadSamplesAtMost(t *testing.T) {
+	tab, c := aheadTable(t)
+	for sample, want := range map[int]int{300: 300, 299: 150, 100: 100} {
+		if n := ahead(tab, c, slices.Repeat([]string{"甲乙丙"}, 100), sample).n; n != want {
+			t.Errorf("300 個字最多抽 %d 個，量了 %d 個，要 %d 個", sample, n, want)
+		}
+	}
+}
+
+func TestAheadRow(t *testing.T) {
+	got := aheadRow("文章", hints{n: 10, plain: 45, pick: 25, tab: 31, codes: [2]int{8, 4}, listed: [2]int{6, 3}, marks: 5, rightMarks: 4})
+	if want := "| 文章 | 10 | 4.50 | 2.50 | 3.10 | 75.0% | 75.0% | 50.0 | 80.0% |"; got != want {
+		t.Errorf("得到 %s，要 %s", got, want)
+	}
+	if got, want := aheadRow("文章", hints{}), "| 文章 | 0 | – | – | – | – | – | – | – |"; got != want {
+		t.Errorf("得到 %s，要 %s", got, want)
+	}
+}
