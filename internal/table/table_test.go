@@ -77,3 +77,63 @@ func TestGuessFindsEveryKindOfTypo(t *testing.T) {
 		t.Error("碼本身的字不該列入猜測")
 	}
 }
+
+func TestMatch(t *testing.T) {
+	tb, err := Read(strings.NewReader("a\t日曰\nab\t明\nabac\t暝\nabc\t暝\nabcde\t甲\naxbc\t乙\nb\t月\nyy\t丙\nyyyab\t」\nzxab\t、\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	freq := func(r rune) float64 { return map[rune]float64{'明': 3, '暝': 2, '乙': 2, '曰': 1}[r] }
+	for _, x := range []struct{ name, pattern, want string }{
+		{"代表零到多碼，字頻相同時依字碼", "a*", "明ab 乙axbc 暝abc 曰a 日a 甲abcde"},
+		{"中間", "a*c", "乙axbc 暝abc"},
+		{"代表零碼", "ab*c", "暝abc"},
+		{"前後不能重疊", "ab*b", ""},
+		{"打滿五碼", "abcde*", "甲abcde"},
+		{"沒有符合的字", "b*c", ""},
+		{"沒有萬用字元", "ab", ""},
+		{"放在第一碼", "*b", ""},
+		{"只有萬用字元", "*", ""},
+		{"兩個萬用字元", "a*b*", ""},
+		{"超過五碼", "abc*def", ""},
+		{"不是字根", "a*1", ""},
+		{"不列符號", "y*", "丙yy"},
+		{"只有符號的碼", "z*", ""},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			var got []string
+			for _, f := range tb.Match(x.pattern, freq) {
+				got = append(got, string(f.Char)+f.Code)
+			}
+			if s := strings.Join(got, " "); s != x.want {
+				t.Errorf("%s 得到 %q，要 %q", x.pattern, s, x.want)
+			}
+		})
+	}
+}
+
+func TestMatchKeepsTheMostFrequent(t *testing.T) {
+	tb := load(t)
+	got := tb.Match("a*", func(r rune) float64 {
+		if r == '明' {
+			return 1
+		}
+		return 0
+	})
+	if len(got) != 50 || got[0] != (Found{'明', "ab"}) {
+		t.Errorf("列出 %d 個字，第一個是 %v", len(got), got[0])
+	}
+}
+
+func TestMatchSkipsSymbols(t *testing.T) {
+	tb := load(t)
+	flat := func(rune) float64 { return 0 }
+	for _, pattern := range []string{"yyy*", "z*"} {
+		if got := tb.Match(pattern, flat); len(got) > 0 {
+			t.Errorf("%s 列出 %v", pattern, got)
+		}
+	}
+	if !slices.Contains(tb.Match("xx*r", flat), Found{'〇', "xxr"}) {
+		t.Error("xx*r 沒有「〇」")
+	}
+}
