@@ -1,4 +1,4 @@
-// 0c-zigen-rank 比較倉頡候選字依字頻與依前文排序的成績，再量打到一半先猜字能少按幾鍵，輸出 Markdown 表格。
+// 0c-zigen-rank 比較倉頡候選字依字頻與依前文排序的成績，包含猜錯碼、同碼字與萬用字元，再量打到一半先猜字能少按幾鍵，輸出 Markdown 表格。
 //
 //	go run ./cmd/0c-zigen-rank -ime <0c-ime 原始碼套件> 文章.txt...
 //
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/0c-biggo/0c-ime/core/lm"
 
@@ -79,7 +81,8 @@ func main() {
 	log.SetFlags(0)
 	ime := flag.String("ime", "", "0c-ime 原始碼套件解開後的目錄（要有 assets/data/lm.bin 與 data/lexicon）")
 	tab := flag.String("table", "tables/cangjie3.tsv", "倉頡碼表")
-	sample := flag.Int("ahead", 5000, "每篇文章最多抽幾個字量打到一半先猜字，0 不做")
+	sample := flag.Int("wildcards", 5000, "每篇文章最多抽幾個字量萬用字元，0 不做")
+	early := flag.Int("ahead", 5000, "每篇文章最多抽幾個字量打到一半先猜字，0 不做")
 	flag.Parse()
 	if *ime == "" || flag.NArg() == 0 {
 		log.Fatal("用法：0c-zigen-rank -ime <0c-ime 原始碼套件> 文章.txt...")
@@ -99,7 +102,7 @@ func main() {
 
 	fmt.Println("| 文章 | 全部字數 | 項目 | 次數 | 排第一：字頻 | 排第一：前文 | 前五個：字頻 | 前五個：前文 | 改對 | 改錯 |")
 	fmt.Println("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|")
-	var guessed []string
+	var wild, guessed []string
 	for _, path := range flag.Args() {
 		f, err := os.Open(path)
 		check(err)
@@ -114,8 +117,18 @@ func main() {
 		fmt.Println(row(name, r.chars, "猜錯碼", r.typo))
 		fmt.Println(row(name, r.chars, "同碼字", r.same))
 		if *sample > 0 {
-			guessed = append(guessed, aheadRow(name, ahead(t, context, sents, *sample)))
+			for i, w := range wildcards(t, context, freq, sents, *sample) {
+				wild = append(wild, wildRow(name, shapes[i].name, "全部", w.all), wildRow(name, shapes[i].name, "較罕用", w.rare))
+			}
 		}
+		if *early > 0 {
+			guessed = append(guessed, aheadRow(name, ahead(t, context, sents, *early)))
+		}
+	}
+	if len(wild) > 0 {
+		fmt.Printf("\n| 文章 | 萬用字元 | 字 | 次數 | 前 %[1]d 個：字頻 | 前 %[1]d 個：前文 |\n", table.MaxMatches)
+		fmt.Println("|---|---|---|---:|---:|---:|")
+		fmt.Println(strings.Join(wild, "\n"))
 	}
 	if len(guessed) > 0 {
 		fmt.Println("\n| 文章 | 先猜字：抽樣字數 | 每字按鍵：不猜 | 每字按鍵：選猜字 | 每字按鍵：只按標示的 Tab | 打一碼就列出 | 打兩碼就列出 | 每百字標示 | 標示猜對 |")
@@ -184,6 +197,99 @@ func one(t *table.Table, next, freq func(rune) float64, r rune, rng *rand.Rand, 
 		near := table.Near(code)
 		typo := near[rng.IntN(len(near))]
 		out.typo.add(slices.Index(t.Guess(typo, freq), r), slices.Index(t.Guess(typo, next), r))
+	}
+}
+
+// shapes 是評測用的萬用字元打法：留下前 head 碼與後 tail 碼，中間換成 *。
+var shapes = []struct {
+	name       string
+	head, tail int
+}{{"前兩碼 + `*` + 尾碼", 2, 1}, {"首碼 + `*` + 尾碼", 1, 1}, {"前兩碼 + `*`", 2, 0}, {"首碼 + `*`", 1, 0}}
+
+const common = 1000 // 字頻在這個名次以內的字算常用，其餘算較罕用
+
+// hits 是用萬用字元查同一批字的成績。
+type hits struct {
+	n         int
+	freq, ctx int // 原本的字有列出來的次數
+}
+
+func (h *hits) merge(o hits) {
+	h.n += o.n
+	h.freq += o.freq
+	h.ctx += o.ctx
+}
+
+type wild struct{ all, rare hits }
+
+func wildRow(name, shape, chars string, h hits) string {
+	if h.n == 0 {
+		return fmt.Sprintf("| %s | %s | %s | 0 | – | – |", name, shape, chars)
+	}
+	p := func(x int) float64 { return 100 * float64(x) / float64(h.n) }
+	return fmt.Sprintf("| %s | %s | %s | %d | %.1f%% | %.1f%% |", name, shape, chars, h.n, p(h.freq), p(h.ctx))
+}
+
+// wildcards 從 sents 平均抽最多 sample 個字，把一部分的碼換成 *，量每種打法。假設前文都打對，用最短的碼，* 至少代替一碼。
+func wildcards(t *table.Table, c *decode.Context, freq func(rune) float64, sents []string, sample int) [4]wild {
+	rare := map[rune]bool{}
+	chars := slices.SortedFunc(maps.Keys(t.Codes), func(a, b rune) int {
+		return cmp.Or(cmp.Compare(freq(b), freq(a)), cmp.Compare(a, b))
+	})
+	for _, r := range chars[min(common, len(chars)):] {
+		rare[r] = true
+	}
+	total := 0
+	starts := make([]int, len(sents)) // 每句的第一個字是全文第幾個字
+	for i, s := range sents {
+		starts[i] = total
+		total += utf8.RuneCountInString(s)
+	}
+	step := max(1, (total+sample-1)/sample)
+	n := runtime.GOMAXPROCS(0)
+	parts := make([][4]wild, n)
+	var wg sync.WaitGroup
+	for w := range n {
+		wg.Go(func() {
+			for i := w; i < len(sents); i += n {
+				want := []rune(sents[i])
+				for j, r := range want {
+					if (starts[i]+j)%step == 0 {
+						lookUp(t, c.Next(want[:j]), freq, r, rare[r], &parts[w])
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	var all [4]wild
+	for _, p := range parts {
+		for i := range p {
+			all[i].all.merge(p[i].all)
+			all[i].rare.merge(p[i].rare)
+		}
+	}
+	return all
+}
+
+func lookUp(t *table.Table, next, freq func(rune) float64, r rune, rare bool, out *[4]wild) {
+	code := t.Codes[r][0]
+	for i, x := range shapes {
+		if len(code) <= x.head+x.tail {
+			continue
+		}
+		pattern := code[:x.head] + "*" + code[len(code)-x.tail:]
+		listed := func(score func(rune) float64) int {
+			if slices.ContainsFunc(t.Match(pattern, score), func(f table.Found) bool { return f.Char == r }) {
+				return 1
+			}
+			return 0
+		}
+		h := hits{1, listed(freq), listed(next)}
+		out[i].all.merge(h)
+		if rare {
+			out[i].rare.merge(h)
+		}
 	}
 }
 
