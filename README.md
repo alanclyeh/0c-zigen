@@ -1,35 +1,40 @@
 # 靈犀字根（0c-zigen）
 
-用字根打字的輸入法，和[靈犀注音](https://github.com/0c-biggo/0c-ime)共用引擎與外殼的程式碼，但有自己的安裝檔、更新與設定程式。可以單獨安裝，也可以兩套都裝。第一版做倉頡三代與速成。
+用字根打字的輸入法，和[靈犀注音](https://github.com/0c-biggo/0c-ime)共用引擎與外殼的程式碼，但有自己的安裝檔、更新與設定程式。可以單獨安裝，也可以兩套都裝。有倉頡、速成、行列、大易，也可以匯入嘸蝦米或其他輸入法的碼表。
 
-狀態：公開測試版 0.9.8。遇到問題或有建議，請開 [Issue](https://github.com/0c-biggo/0c-zigen/issues)。
+狀態：公開測試版 0.9.9。遇到問題或有建議，請開 [Issue](https://github.com/0c-biggo/0c-zigen/issues)。
 
 ## 安裝
 
 | 系統 | 下載 |
 |---|---|
-| Windows 10、11（x64） | [安裝程式](https://s3.biggo.com/0c-releases/releases/zigen/0.9.8/0c-zigen-0.9.8-windows-amd64-setup.exe) |
-| macOS 13 以上（Apple 晶片） | [安裝程式](https://s3.biggo.com/0c-releases/releases/zigen/0.9.8/0c-zigen-0.9.8-macos-arm64.pkg) |
-| macOS 13 以上（Intel） | [安裝程式](https://s3.biggo.com/0c-releases/releases/zigen/0.9.8/0c-zigen-0.9.8-macos-amd64.pkg) |
+| Windows 10、11（x64） | [安裝程式](https://s3.biggo.com/0c-releases/releases/zigen/0.9.9/0c-zigen-0.9.9-windows-amd64-setup.exe) |
+| macOS 13 以上（Apple 晶片） | [安裝程式](https://s3.biggo.com/0c-releases/releases/zigen/0.9.9/0c-zigen-0.9.9-macos-arm64.pkg) |
+| macOS 13 以上（Intel） | [安裝程式](https://s3.biggo.com/0c-releases/releases/zigen/0.9.9/0c-zigen-0.9.9-macos-amd64.pkg) |
 | Linux（x64、ARM64；Fcitx5 或 IBus） | 在終端機執行下面這行 |
 
 ```sh
 curl -fsSL https://s3.biggo.com/0c-releases/feeds/zigen-install.sh | sh
 ```
 
-裝好後開啟「靈犀字根設定」，在「總覽」按「加入」，選擇倉頡或速成，再切換到它就能打字。macOS 第一次加入時會詢問兩次，兩次都按「允許」。
+裝好後開啟「靈犀字根設定」，在「總覽」選要用的輸入法按「加入」，再切換到它就能打字。macOS 第一次加入時會詢問兩次，兩次都按「允許」。
 
 之後會自動更新。更新紀錄與所有檔案在 [Releases](https://github.com/0c-biggo/0c-zigen/releases)。
 
-## 第一版做什麼
+## 有哪些輸入法
 
-| | 倉頡 | 速成 |
+| 名稱 | 碼表 | 送字方式 |
 |---|---|---|
-| 送字方式 | 一次一個字，選好直接送出 | 連續打，整句一起選字，Enter 送出 |
-| 特色 | 打錯一碼時猜出原本要打的字 | 依整句內容選字，不必每個字都挑 |
-| 照舊習慣 | 空白送第一個字，數字選字 | 候選順序固定，打完兩碼就能按數字選字 |
+| 倉頡 | 三代，五代的碼也打得出來；同一個碼兩代都有字時，三代的排前面 | 一次一個字，空白送第一個字，數字選字 |
+| 速成 | 倉頡三代取首尾碼 | 連續打，整句一起選字，Enter 送出 |
+| 行列 | 行列 30 大字集 | 一、二碼列出簡碼，按數字選；W 加數字是符號 |
+| 大易 | 四碼 | 第一個字按空白，其他依序按 `'` `[` `]` `-` `\` |
+| 靈米 | 自己匯入嘸蝦米碼表：`.cin`、`liu-uni.tab`，或貼上碼表的網址。電腦裡裝過行易版的，Windows、macOS 可以直接匯入 | 空白送第一個字，數字或 V、R、S、F… 選字 |
+| 自訂碼表 | 自己匯入其他輸入法的 `.cin` | 照碼表的順序 |
 
-不做：個人學習、中英混打、匯入碼表、神經選字。先看第一版實際好不好用再決定。
+打錯碼時會列出猜測的字，不會自動送出。速成也可以改成固定的候選順序，打完兩碼就按數字選字。
+
+不做：個人學習、中英混打、神經選字。
 
 ### 為什麼速成要整句組字
 
@@ -85,7 +90,7 @@ curl -fsSL https://s3.biggo.com/0c-releases/feeds/zigen-install.sh | sh
 | `0c-ime` | 兩套共用的程式碼：引擎、各平台外殼、設定程式、安裝與更新。用不同的建置選項產出靈犀注音與靈犀字根 |
 | `0c-zigen` | 碼表、轉檔與檢查工具、評測、規劃與問題回報 |
 
-這裡產出一份碼表資料包，由 `0c-ime` 打包時固定版本與雜湊帶入。引擎讀資料包，不把碼表寫死在程式裡，之後加碼表就不用改引擎。
+這裡放倉頡三代的碼表；倉頡五代、行列與大易的在 `0c-ime` 的 `data/zigen`，打包時一起編成資料包。引擎讀資料包，不把碼表寫死在程式裡。
 
 引擎和靈犀注音共用同一套組字程式：一格可以放注音，也可以放字根碼，查詞、整句解碼、選定與回頭改字都不另寫。字根專屬的收碼規則放在自己的檔案。
 
