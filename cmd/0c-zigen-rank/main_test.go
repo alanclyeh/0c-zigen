@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -127,5 +128,79 @@ func TestLoadWords(t *testing.T) {
 	}
 	if got, want := loadWords(dir), []string{"今天", "天"}; !slices.Equal(got, want) {
 		t.Errorf("得到 %q，要 %q", got, want)
+	}
+}
+
+func TestWildcardsCountListedCharacters(t *testing.T) {
+	// a 開頭有 60 個較常用的字，排在「乙」前面，只有前文能把它拉進來。
+	var b strings.Builder
+	b.WriteString("a\t")
+	for r := rune(0x4e00); b.Len() < 2+3*60; r++ {
+		if r != '乙' && r != '丙' {
+			b.WriteRune(r)
+		}
+	}
+	b.WriteString("\nabcd\t乙\nm\t丙\n")
+	tab, err := table.Read(strings.NewReader(b.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := lm.NewMem()
+	m.SetUni("丙乙", .05)
+	c := decode.NewContext(m, []string{"丙乙"}, .9)
+	freq := func(r rune) float64 {
+		if r == '乙' {
+			return 0
+		}
+		return 1
+	}
+	const times = 50
+	got := wildcards(tab, c, freq, slices.Repeat([]string{"丙乙"}, times), 2*times)
+	both := hits{n: times, freq: times, ctx: times}
+	// 前兩碼*尾碼、首碼*尾碼、前兩碼* 只對到「乙」；首碼* 還對到另外 60 個字。
+	for i, want := range []hits{both, both, both, {n: times, ctx: times}} {
+		if got[i].all != want || got[i].rare != (hits{}) {
+			t.Errorf("%s：得到 %+v，要 %+v，沒有較罕用的字", shapes[i].name, got[i], want)
+		}
+	}
+}
+
+func TestWildcardsSamplesAtMost(t *testing.T) {
+	tab, c, freq := realTable(t)
+	for sample, want := range map[int]int{300: 300, 299: 150, 150: 150, 100: 100} {
+		if n := wildcards(tab, c, freq, slices.Repeat([]string{"飯"}, 300), sample)[0].all.n; n != want {
+			t.Errorf("300 個字最多抽 %d 個，量了 %d 個，要 %d 個", sample, n, want)
+		}
+	}
+}
+
+func TestWildcardsRareStartsAfterTheTop1000(t *testing.T) {
+	tab, c, _ := realTable(t)
+	chars := slices.Sorted(maps.Keys(tab.Codes))
+	at := slices.Index(chars, '飯')
+	// 飯排第 1000 名，它的下一個字排第 1001 名。
+	scores := map[rune]float64{}
+	for i, r := range chars[at-999:] {
+		scores[r] = float64(len(chars) - i)
+	}
+	freq := func(r rune) float64 { return scores[r] }
+	next := chars[at+1]
+	if len(tab.Codes[next][0]) < 2 {
+		t.Fatalf("%c 只有一碼", next)
+	}
+	for r, want := range map[rune]int{'飯': 0, next: 1} {
+		if n := wildcards(tab, c, freq, []string{string(r)}, 1)[3].rare.n; n != want {
+			t.Errorf("%c 算較罕用的次數是 %d，要 %d", r, n, want)
+		}
+	}
+}
+
+func TestWildRow(t *testing.T) {
+	got := wildRow("文章", "首碼", "全部", hits{n: 10, freq: 3, ctx: 4})
+	if want := "| 文章 | 首碼 | 全部 | 10 | 30.0% | 40.0% |"; got != want {
+		t.Errorf("得到 %s，要 %s", got, want)
+	}
+	if got, want := wildRow("文章", "首碼", "較罕用", hits{}), "| 文章 | 首碼 | 較罕用 | 0 | – | – |"; got != want {
+		t.Errorf("得到 %s，要 %s", got, want)
 	}
 }
