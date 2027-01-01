@@ -70,6 +70,7 @@ curl -fsSL https://s3.biggo.com/0c-releases/feeds/zigen-install.sh | sh
 - 猜測涵蓋打錯、少打、多打一碼，以及相鄰兩碼對調。同一個模擬裡只靠字頻排序，原本的字有 82.4% 排第一、97.7% 在前五個。
 - 猜測依同一句前面的字排序，見[依前文排序](#依前文排序)。同碼的字順序固定，不隨前文改變。
 - 還沒打完時可以先猜字，見[打到一半先猜字](#打到一半先猜字)。目前只有評測，引擎還沒接上。
+- 打錯時可以連按兩次 Backspace 清掉整個碼，見[連按兩次 Backspace](#連按兩次-backspace)。目前只有規格與修改檔，引擎還沒接上。
 
 **速成**
 - 打滿兩碼就收成一個字；只有一碼的字按空白收。
@@ -141,6 +142,16 @@ curl -fsSL https://s3.biggo.com/0c-releases/feeds/zigen-install.sh | sh
 - 只按 Tab 的數字沒有扣掉補全先用掉 Tab 的情況。碼有對應的字時若全部讓給補全，少按約 14%。
 - 這是上限：假設前文與碼都打對，要的字一出現就選。實際上看候選也要時間，少按的比例不等於變快的比例。
 - 新聞取自 [NTREX](https://github.com/MicrosoftTranslator/NTREX)，口語短句取自 [Common Voice](https://github.com/common-voice/common-voice)，百科取自 [UD Chinese GSD](https://github.com/UniversalDependencies/UD_Chinese-GSD)，技術文件取自 `0c-ime` 的說明文件。語言模型可能看過這些文章，數字可能偏高。
+
+### 連按兩次 Backspace
+
+打錯字根時，連按兩次 Backspace 就清掉整個碼，不用一碼一碼刪。`0c-ime` 的引擎還沒接上，可以直接套用的修改在 [`patches/0c-ime-double-backspace.patch`](patches/0c-ime-double-backspace.patch)。
+
+- 用設定選單，預設關閉，關閉時按鍵行為不變。可選 0.1、0.13、0.15、0.17、0.2 秒，是兩下之間最多隔多久。超過就照舊一次刪一碼。
+- 適用倉頡、行列、大易與匯入的碼表，打錯的碼、含 `*` 的碼、列著候選時也一樣。速成最多留一碼，不適用。
+- 清掉後習慣多按的幾下會收掉，不會刪到文件裡的字：每下間隔在 0.3 秒內，最多到原本的碼數。
+- 兩下之間按了別的鍵就重新計算。
+- Windows 外殼在沒有組字時不把 Backspace 交給引擎，所以多按的收不掉，設定說明會提醒。
 
 ## 兩個 repo 的分工
 

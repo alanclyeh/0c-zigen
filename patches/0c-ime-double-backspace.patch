@@ -1,0 +1,684 @@
+diff --git a/Makefile b/Makefile
+index d791d2d..ef7ff47 100644
+--- a/Makefile
++++ b/Makefile
+@@ -56,6 +56,7 @@ test-zigen:
+ 	$(GO) test -tags zigen -run 'Zigen|HeaderMatches' ./cmd/... ./internal/...
+ 	$(MAKE) PRODUCT=zigen native-server
+ 	ZC_NATIVE_BIN="$(abspath build/native-zigen)" $(GO) test -tags zigen -run "^TestZigenVocabOffline$$" ./cmd/0c-update
++	ZC_NATIVE_BIN="$(abspath build/native-zigen)" $(GO) test -tags zigen,nativegolden -run "^TestZigenDoubleBackspace" ./internal/nativecheck
+ 
+ PRODUCT_CPPFLAGS := $(if $(PRODUCT),-DZC_PRODUCT_ZIGEN) -Iinternal/product
+ PRODUCT_GOFLAGS  := $(if $(PRODUCT),-tags $(PRODUCT))
+diff --git a/cmd/0c-update/auto.go b/cmd/0c-update/auto.go
+index 5a783bb..b30bec5 100644
+--- a/cmd/0c-update/auto.go
++++ b/cmd/0c-update/auto.go
+@@ -983,6 +983,7 @@ func statusMap(base, installed string, dial autoupdate.Dialer) map[string]any {
+ 				delete(values, key)
+ 			}
+ 			values["dayi_address"] = st.DayiAddress
++			values["double_backspace_ms"] = st.DoubleBackspaceMS
+ 		} else {
+ 			values["halfwidth_backslash"] = st.HalfwidthBackslash
+ 			values["halfwidth_underscore"] = st.HalfwidthUnderscore
+diff --git a/cmd/0c-update/contract.go b/cmd/0c-update/contract.go
+index 3df2eb2..ea03658 100644
+--- a/cmd/0c-update/contract.go
++++ b/cmd/0c-update/contract.go
+@@ -276,6 +276,13 @@ func runningValues(info map[string]string) map[string]string {
+ 	case "false":
+ 		out["dayi-keys"] = "punctuation"
+ 	}
++	switch ms := info["double_backspace_ms"]; ms { // 只有靈犀字根的引擎回報
++	case "":
++	case "0":
++		out["double-backspace"] = "off"
++	default:
++		out["double-backspace"] = ms
++	}
+ 	switch info["cjk_latin_space"] { // #273
+ 	case "true":
+ 		out["cjk-latin-space"] = "on"
+diff --git a/cmd/0c-update/double_backspace_zigen_test.go b/cmd/0c-update/double_backspace_zigen_test.go
+new file mode 100644
+index 0000000..6ef5bd3
+--- /dev/null
++++ b/cmd/0c-update/double_backspace_zigen_test.go
+@@ -0,0 +1,17 @@
++//go:build zigen
++
++package main
++
++import "testing"
++
++// 引擎回報的間隔換成設定值，設定程式才知道有沒有待套用的變更。
++func TestZigenDoubleBackspaceRunning(t *testing.T) {
++	for reported, want := range map[string]string{"0": "off", "130": "130"} {
++		if got := runningValues(map[string]string{"double_backspace_ms": reported})["double-backspace"]; got != want {
++			t.Errorf("回報 %q 讀成 %q", reported, got)
++		}
++	}
++	if v, ok := runningValues(map[string]string{})["double-backspace"]; ok {
++		t.Errorf("舊引擎沒有回報，讀成 %q", v)
++	}
++}
+diff --git a/cmd/0c-update/main.go b/cmd/0c-update/main.go
+index 63afc96..57120f8 100644
+--- a/cmd/0c-update/main.go
++++ b/cmd/0c-update/main.go
+@@ -108,6 +108,8 @@ func listSettings(w io.Writer, r settings.Report, path string) {
+ 	if product.Zigen {
+ 		dayiKeys, _ := s.Value("dayi-keys")
+ 		fmt.Fprintf(w, "dayi-keys=%s（大易沒在打字時的 ' [ ] - \\ `：punctuation 打 ，。？、；：；address 打 號路街鄉鎮巷）\n", dayiKeys)
++		erase, _ := s.Value("double-backspace")
++		fmt.Fprintf(w, "double-backspace=%s（打字根時連按兩次 Backspace 清掉整個碼：off 關閉；100、130、150、170 或 200 是兩次之間最多隔幾毫秒；速成不適用）\n", erase)
+ 	}
+ 	cjkSpace, _ := s.Value("cjk-latin-space")
+ 	fmt.Fprintf(w, "cjk-latin-space=%s（自動加空格：off 不補；on 送出時在中文字和英文字母相連處補半形空格，例如「用Python寫」送出「用 Python 寫」，數字旁不補；all 數字旁也補，例如「第2版」送出「第 2 版」、「有50%%的人」送出「有 50%% 的人」。已有空格與標點旁不補，也不跟前面已送出的字補；數字要在組字裡打才補得到；「我的片語」照原樣送出）\n", cjkSpace)
+diff --git a/core/native/cangjie.c b/core/native/cangjie.c
+index d24d822..7f08264 100644
+--- a/core/native/cangjie.c
++++ b/core/native/cangjie.c
+@@ -461,6 +461,29 @@ static zc_root_result choose(zc_session *s, const char *k, bool send, zc_snapsho
+     return zc_turns_page(s,k) ? ZC_ROOT_MENU : ZC_ROOT_DONE;
+ }
+ 
++static bool erased_within(const zc_session *s, unsigned ms) {
++    return s->erased_at && s->now_ms-s->erased_at<=ms;
++}
++
++static zc_root_result erase(zc_session *s, bool all) {
++    if (!all && erased_within(s,s->opt.double_backspace_ms)) {
++        s->spare_erases=s->py_n-1;
++        all=true;
++    }
++    s->py_n=all ? 0 : s->py_n-1;
++    s->py[s->py_n]=0;
++    s->erased_at=s->opt.double_backspace_ms ? s->now_ms : 0;
++    return result(list_words(s,false));
++}
++
++// 習慣一個一個刪的人會多按幾下。碼已經清掉了，多按的不能刪到文件裡的字，所以 0.3 秒內都收掉。
++static bool absorb_erase(zc_session *s) {
++    if (!s->spare_erases || !erased_within(s,300)) return false;
++    --s->spare_erases;
++    s->erased_at=s->now_ms;
++    return true;
++}
++
+ static zc_root_result choosing_key(zc_session *s, const char **key, zc_snapshot *out) {
+     const zc_table *t=s->opt.table;
+     const char *k=*key, *digit=zc_menu_digit(k);
+@@ -471,11 +494,7 @@ static zc_root_result choosing_key(zc_session *s, const char **key, zc_snapshot
+         return ZC_ROOT_MENU;
+     }
+     if (!strcmp(k," ") || !strcmp(k,"Enter")) return result(zc_cangjie_pick(s,id));
+-    if (!strcmp(k,"Backspace") || !strcmp(k,"Escape")) {
+-        s->py_n=*k=='B' ? s->py_n-1 : 0;
+-        s->py[s->py_n]=0;
+-        return result(list_words(s,false));
+-    }
++    if (!strcmp(k,"Backspace") || !strcmp(k,"Escape")) return erase(s,*k=='E');
+     const char *at=digit || !k[1] ? strchr(s->keys,digit ? *digit : *k) : NULL;
+     if (at) {
+         id=id/size*size+(size_t)(at-s->keys);
+@@ -563,12 +582,8 @@ zc_root_result zc_cangjie_key(zc_session *s, const char **key, zc_snapshot *out)
+         if (s->py_n==longest) return refuse(s,out);
+         return result(zc_root_append(s,*k) && list_words(s,false));
+     }
+-    if (!s->py_n) return ZC_ROOT_PASS;
+-    if (!strcmp(k,"Backspace") || !strcmp(k,"Escape")) {
+-        s->py_n=*k=='B' ? s->py_n-1 : 0;
+-        s->py[s->py_n]=0;
+-        return result(list_words(s,false));
+-    }
++    if (!s->py_n) return !strcmp(k,"Backspace") && absorb_erase(s) ? ZC_ROOT_DONE : ZC_ROOT_PASS;
++    if (!strcmp(k,"Backspace") || !strcmp(k,"Escape")) return erase(s,*k=='E');
+     if (s->options) {
+         if (pick) return ZC_ROOT_MENU;
+         if (digit && (!t || strchr(s->keys,*digit))) { *key=digit; return ZC_ROOT_MENU; }
+diff --git a/core/native/session.c b/core/native/session.c
+index 7528edd..7be0aea 100644
+--- a/core/native/session.c
++++ b/core/native/session.c
+@@ -4533,6 +4533,13 @@ bool zc_handle(zc_session *s, zc_request r, zc_snapshot *out) {
+         s->retry_symbol=s->refused_symbol;
+         s->refused_symbol.text[0]=0;
+     }
++    if (r.action!=ZC_VIEW && r.action!=ZC_CONTEXT && r.action!=ZC_DISPLAY) {
++        s->now_ms=r.at_ms;
++        if (!r.at_ms || (r.action!=ZC_BACKSPACE && (r.action!=ZC_KEY || strcmp(r.key,"Backspace")))) {
++            s->erased_at=0;
++            s->spare_erases=0;
++        }
++    }
+     if (r.action!=ZC_KEY && r.action!=ZC_VIEW) s->marking=false;
+     s->allow_rerank=r.action==ZC_SYMBOL || r.action==ZC_BACKSPACE ||
+         (r.action==ZC_KEY && (strlen(r.key)==1 || !strcmp(r.key,"Backspace")));
+diff --git a/core/native/session.h b/core/native/session.h
+index 1445ea0..86586f1 100644
+--- a/core/native/session.h
++++ b/core/native/session.h
+@@ -47,6 +47,7 @@ typedef struct {
+     zc_personal *root_words; // 字根產品共用的詞面紀錄與自訂詞，不用這份模型解碼字根
+     const zc_table *table; // 靈米以後的種類才有，借用到 session 結束
+     const zc_lexicon *char_frequency; // 碼表猜字用的字頻：倉頡的詞庫，借用到 session 結束。沒有就看單獨成詞的頻率
++    unsigned double_backspace_ms; // 這段時間內連按兩次 Backspace 清掉整個碼，0 是關閉。速成不適用
+     bool dayi_address; // 大易的 ' [ ] - \ ` 打號路街鄉鎮巷，預設是標點
+     zc_layout layout;
+     zc_input_style style;
+@@ -107,6 +108,7 @@ typedef struct {
+     uint64_t context_id; // on=true 時回傳前一次提交的確認碼
+     bool digit_known, digit_before; // 外殼可在未組字時告知游標前是否為半形數字
+     bool restore; // ZC_TOGGLE 立即切回注音，外殼已確認中間沒有其他操作
++    uint64_t at_ms; // 收到按鍵的單調時間，0 表示不知道，不判斷連按
+ } zc_request;
+ 
+ enum { ZC_NINE_MAX=12 };
+diff --git a/core/native/session_internal.h b/core/native/session_internal.h
+index 1ad2c52..e7805c2 100644
+--- a/core/native/session_internal.h
++++ b/core/native/session_internal.h
+@@ -164,6 +164,9 @@ struct zc_session {
+     } cycle;
+     bool root_changed, root_hint, root_hint_stale;
+     bool root_failed; // 碼表沒有這個碼，而且已經按過空白
++    uint64_t now_ms; // 這次請求的時間（zc_request.at_ms）
++    uint64_t erased_at; // 上一次用 Backspace 刪字根的時間，中間有別的操作就歸零
++    size_t spare_erases; // 連按清掉整個碼時多清了幾個字根，接著連按的 Backspace 最多再收下這麼多次
+     bool root_choosing; // 按過空白，正在同碼的字裡選
+     bool root_quick; // 列出的是行列的簡碼
+     zc_syllable root_recalled; // 用 * 查到的字的碼，字送出後提示
+diff --git a/internal/nativecheck/ipc_double_backspace_test.go b/internal/nativecheck/ipc_double_backspace_test.go
+new file mode 100644
+index 0000000..04822c8
+--- /dev/null
++++ b/internal/nativecheck/ipc_double_backspace_test.go
+@@ -0,0 +1,164 @@
++//go:build (nativecheck || nativegolden) && (linux || darwin || windows)
++
++package nativecheck
++
++import (
++	"testing"
++	"time"
++
++	"github.com/0c-biggo/0c-ime/bridge/ipc"
++	"github.com/0c-biggo/0c-ime/core/proto"
++	"github.com/0c-biggo/0c-ime/internal/product"
++)
++
++const ipcDoubleBackspace = 1 << 21 // 間隔 200 毫秒
++
++func (s *sessionBox) erase(want string, handled bool) {
++	s.engine.Helper()
++	if snap := s.key(proto.KeyBackspace); snap.Text() != want || snap.Handled != handled || snap.Commit != "" {
++		s.engine.Fatalf("Backspace 後組字 %q、handled=%v、送出 %q，應為 %q、%v", snap.Text(), snap.Handled, snap.Commit, want, handled)
++	}
++}
++
++// 五碼連按五下：第一下刪一碼，第二下清光，後面三下收掉，第六下才交給程式刪文件裡的字。
++func TestDoubleBackspaceClearsCode(t *testing.T) {
++	s := cangjieSession(t, "0c", ipcDoubleBackspace)
++	s.typeKeys("qqqqq")
++	s.erase("手手手手", true)
++	// Linux 的外殼在按鍵之間更新前文與顯示欄數，不算中斷連按。
++	s.send(proto.Request{Type: proto.Context, ContextEnabled: true})
++	s.send(proto.Request{Type: proto.Display})
++	for range 4 {
++		s.erase("", true)
++	}
++	s.erase("", false)
++
++	// 按過空白、列著猜測的錯碼一樣能清。
++	s.typeKeys("vq ")
++	s.erase("女", true)
++	s.erase("", true)
++	s.erase("", false)
++
++	// 含 * 的碼，清完重打正常。
++	s.typeKeys("v*d")
++	s.erase("女*", true)
++	s.erase("", true)
++	s.typeKeys("vnd")
++	s.wantCommit(" ", "好")
++	s.erase("", false)
++}
++
++func TestDoubleBackspaceOff(t *testing.T) {
++	s := cangjieSession(t, "0c", 0)
++	s.typeKeys("vnd")
++	s.erase("女弓", true)
++	s.erase("女", true)
++	s.erase("", true)
++	s.erase("", false)
++}
++
++// 中間打過字根就重新算，慢慢按照舊一次刪一碼，清除後停一下也不再收掉 Backspace。
++func TestDoubleBackspaceNeedsTwoQuickPresses(t *testing.T) {
++	s := cangjieSession(t, "0c", ipcDoubleBackspace)
++	s.typeKeys("vnd")
++	s.erase("女弓", true)
++	s.typeKeys("d")
++	s.erase("女弓", true)
++	s.send(proto.Request{Type: proto.Cancel})
++
++	s.typeKeys("qqqqq")
++	s.erase("手手手手", true)
++	s.engine.advance(s.engine.conn)
++	s.erase("手手手", true)
++	s.erase("", true)
++	s.engine.advance(s.engine.conn)
++	s.erase("", false)
++}
++
++// 行列按空白後列著選字，也走同一條規則。速成照舊一次刪一個。
++func TestDoubleBackspaceOtherKinds(t *testing.T) {
++	s := builtinSession(t, "array", "0c", ipcDoubleBackspace)
++	s.typeKeys("caf")
++	s.key(" ")
++	s.wantMenu("3v1-4-", "汗汙汧", "123", 0)
++	s.erase("3v1-", true)
++	s.erase("", true)
++	s.erase("", true)
++	s.erase("", false)
++
++	// 打完碼先刪一鍵、再按空白就不算連按，選字時的 Backspace 照舊一次刪一碼。
++	s.typeKeys("caff")
++	s.key(proto.KeyBackspace)
++	s.key(" ")
++	s.erase("3v1-", true)
++	s.erase("", true)
++
++	q := quickSessionWith(t, "0c", ipcDoubleBackspace, quickWords())
++	q.typeKeys("hihi")
++	before := len([]rune(q.last.Text()))
++	q.key(proto.KeyBackspace)
++	q.key(proto.KeyBackspace)
++	if got := len([]rune(q.last.Text())); before != 2 || got != 0 {
++		t.Fatalf("速成 %d 個字，刪兩次剩 %d", before, got)
++	}
++}
++
++// 經過正式引擎的設定檔。兩下隔的時間在設定內算連按，超過就不算；不在選單裡的值當成關閉。
++func TestZigenDoubleBackspaceSetting(t *testing.T) {
++	for _, tc := range []struct {
++		settings, health string
++		gap              time.Duration
++		clears           bool
++	}{
++		{`{"double_backspace_ms":100}`, "100", 0, true},
++		{`{"double_backspace_ms":100}`, "100", 120 * time.Millisecond, false},
++		{`{"double_backspace_ms":130}`, "130", 0, true},
++		{`{"double_backspace_ms":130}`, "130", 150 * time.Millisecond, false},
++		{`{"double_backspace_ms":150}`, "150", 0, true},
++		{`{"double_backspace_ms":170}`, "170", 0, true},
++		{`{"double_backspace_ms":170}`, "170", 190 * time.Millisecond, false},
++		{`{"double_backspace_ms":200}`, "200", 100 * time.Millisecond, true},
++		{`{"double_backspace_ms":200}`, "200", 220 * time.Millisecond, false},
++		{`{}`, "0", 0, false},
++		{`{"double_backspace_ms":250}`, "0", 0, false},
++		{`{"double_backspace_ms":300}`, "0", 0, false},
++	} {
++		root := hostDir(t)
++		hostSettings(t, root, []byte(tc.settings))
++		h := runHost(t, nativeHost(t), root, quickPack(t, quickWords()))
++		if got, ok := h.op("health").Info["double_backspace_ms"]; (ok || product.Zigen) && got != tc.health {
++			t.Errorf("%s 回報 %q", tc.settings, got)
++		}
++		r := exchange(t, h.c, ipc.Envelope{Op: ipc.OpOpen, Kind: "cangjie"})
++		h.keys(r.Session, "v", "n", "d", "Backspace")
++		time.Sleep(tc.gap)
++		snap := h.keys(r.Session, "Backspace")
++		if (snap.Text() == "") != tc.clears {
++			t.Errorf("%s 連按兩次後組字 %q", tc.settings, snap.Text())
++		}
++		h.keys(r.Session, "Escape")
++		h.op("drain")
++		h.wait()
++	}
++}
++
++// 間隔設到最短時，清掉後 0.3 秒內多按的仍不刪文件裡的字。
++func TestZigenDoubleBackspaceKeepsGuard(t *testing.T) {
++	root := hostDir(t)
++	hostSettings(t, root, []byte(`{"double_backspace_ms":100}`))
++	h := runHost(t, nativeHost(t), root, quickPack(t, quickWords()))
++	r := exchange(t, h.c, ipc.Envelope{Op: ipc.OpOpen, Kind: "cangjie"})
++	if snap := h.keys(r.Session, "v", "n", "d", "f", "Backspace", "Backspace"); snap.Text() != "" {
++		t.Fatalf("沒有清掉：%q", snap.Text())
++	}
++	time.Sleep(180 * time.Millisecond)
++	if snap := h.keys(r.Session, "Backspace"); !snap.Handled {
++		t.Error("0.18 秒後多按的 Backspace 交給了程式")
++	}
++	time.Sleep(400 * time.Millisecond)
++	if snap := h.keys(r.Session, "Backspace"); snap.Handled {
++		t.Error("停過 0.3 秒後還在收 Backspace")
++	}
++	h.op("drain")
++	h.wait()
++}
+diff --git a/internal/nativecheck/testdata/decode.c b/internal/nativecheck/testdata/decode.c
+index b901eb3..2bdfa02 100644
+--- a/internal/nativecheck/testdata/decode.c
++++ b/internal/nativecheck/testdata/decode.c
+@@ -789,7 +789,7 @@ int run_driver(int argc, char **argv) {
+             uint64_t context=0;
+             if (doc) assert(sscanf(first,"%*u,%*u,%*u,%*u,%*u,%" SCNu64,&context)==1);
+             zc_request req={(zc_action)action,second,index,on,privacy,group,length,neighbors,nn,doc && length,context,
+-                            strstr(line,"digit")!=NULL,strstr(line,"digit1")!=NULL,strstr(line,"restore")!=NULL};
++                            strstr(line,"digit")!=NULL,strstr(line,"digit1")!=NULL,strstr(line,"restore")!=NULL,0};
+             if (!strncmp(line,"keybox",6)) {
+                 if (!zc_engine_handle(engine,strtoull(line+6,NULL,10),req,&v)) {
+                     puts("invalid");
+diff --git a/internal/nativecheck/testdata/ipc.c b/internal/nativecheck/testdata/ipc.c
+index 4d2e840..5a10e48 100644
+--- a/internal/nativecheck/testdata/ipc.c
++++ b/internal/nativecheck/testdata/ipc.c
+@@ -273,6 +273,7 @@ int run_driver(int argc, char **argv) {
+         opts.error_hint=false;
+     }
+     // 逐項測試開關，不改變其他鍵盤設定。
++    if (flags&(1<<21)) opts.double_backspace_ms=200;
+     if (flags&(1<<20)) opts.right_accepts_rewrite=true;
+     if (flags&(1<<22)) opts.abbreviation=true;
+     if (flags&(1<<23)) opts.hide_equals=true;
+diff --git a/internal/nativeipc/ipc.c b/internal/nativeipc/ipc.c
+index 0d5b72a..5a516d6 100644
+--- a/internal/nativeipc/ipc.c
++++ b/internal/nativeipc/ipc.c
+@@ -249,6 +249,7 @@ static bool respond(zc_ipc_client *c) {
+         (!op || (yyjson_is_str(op) && strlen(yyjson_get_str(op))==yyjson_get_len(op))) &&
+         (!version || (yyjson_is_int(version) && (!yyjson_is_uint(version) || yyjson_get_uint(version)<=INT64_MAX))) &&
+         (!vocab || yyjson_is_obj(vocab)) && (!req || zc_ipc_request(req,&r,&simplified));
++    r.at_ms=c->server->opt.now(c->server->opt.host)/1000000;
+     doc *d=valid ? yyjson_mut_doc_new(NULL) : NULL;
+     value *reply=d ? yyjson_mut_obj(d) : NULL;
+     char *json=NULL;
+diff --git a/internal/nativeipc/service.c b/internal/nativeipc/service.c
+index c031a91..8586fe7 100644
+--- a/internal/nativeipc/service.c
++++ b/internal/nativeipc/service.c
+@@ -141,6 +141,10 @@ static void data_info(zc_service *s) {
+ static const char *boolean(bool value) { return value ? "true" : "false"; }
+ 
+ static bool input_info(const zc_options *o, zc_ipc_info *out) {
++#ifdef ZC_PRODUCT_ZIGEN
++    char erase[11];
++    snprintf(erase,sizeof(erase),"%u",o->double_backspace_ms);
++#endif
+     static const char *const layouts[]={"standard","eten","hsu","pinyin","xiaohe"};
+     if ((unsigned)o->layout>ZC_XIAOHE) return false;
+     return zc_ipc_info_set(out,"keyboard_layout",layouts[o->layout]) &&
+@@ -150,6 +154,7 @@ static bool input_info(const zc_options *o, zc_ipc_info *out) {
+         zc_ipc_info_set(out,"all_symbols_halfwidth",boolean(o->all_symbols_halfwidth)) &&
+ #ifdef ZC_PRODUCT_ZIGEN
+         zc_ipc_info_set(out,"dayi_address",boolean(o->dayi_address)) &&
++        zc_ipc_info_set(out,"double_backspace_ms",erase) &&
+ #endif
+         zc_ipc_info_set(out,"cjk_latin_space",boolean(o->cjk_latin_space)) &&
+         zc_ipc_info_set(out,"cjk_digit_space",boolean(o->cjk_digit_space)) &&
+diff --git a/internal/nativeipc/settings.c b/internal/nativeipc/settings.c
+index fec4a5b..d28afbf 100644
+--- a/internal/nativeipc/settings.c
++++ b/internal/nativeipc/settings.c
+@@ -290,6 +290,8 @@ static bool decode(zc_settings *cfg, json *obj) {
+     o->document_context_off=!flag(obj,"document_context",true);
+     o->shift_symbol_halfwidth=flag(obj,"shift_symbol_halfwidth",false);
+     o->all_symbols_halfwidth=o->shift_symbol_halfwidth && flag(obj,"all_symbols_halfwidth",false);
++    ms=yyjson_get_uint(yyjson_obj_get(obj,"double_backspace_ms"));
++    o->double_backspace_ms=(ms==100 || ms==130 || ms==150 || ms==170 || ms==200) ? (unsigned)ms : 0;
+     o->dayi_address=flag(obj,"dayi_address",false);
+     o->cjk_latin_space=flag(obj,"cjk_latin_space",false);
+     o->cjk_digit_space=o->cjk_latin_space && flag(obj,"cjk_digit_space",false);
+diff --git a/internal/settings/keywords.go b/internal/settings/keywords.go
+index cf3458d..9e3c60c 100644
+--- a/internal/settings/keywords.go
++++ b/internal/settings/keywords.go
+@@ -76,6 +76,8 @@ func keywords(key string) []string {
+ 		return []string{"分號", "鍵帽", "標點", "符號"}
+ 	case "dayi-keys":
+ 		return []string{"地址鍵", "標點", "號路街鄉鎮巷", "引號", "中括號"}
++	case "double-backspace":
++		return []string{"退格", "倒退", "刪除", "清空", "重打"}
+ 	case "cjk-latin-space":
+ 		return []string{"空白", "間距", "排版", "盤古"}
+ 	case "zhuyin-error-hint":
+diff --git a/internal/settings/settings.go b/internal/settings/settings.go
+index eb9b87e..484bbdd 100644
+--- a/internal/settings/settings.go
++++ b/internal/settings/settings.go
+@@ -119,6 +119,9 @@ type Settings struct {
+ 	ShiftSymbolHalfwidth bool `json:"shift_symbol_halfwidth"`
+ 	// DayiAddress：靈犀大易沒在打字時，' [ ] - \ ` 打號、路、街、鄉、鎮、巷，不打標點。只有靈犀字根讀寫這一欄。
+ 	DayiAddress bool `json:"dayi_address,omitempty"`
++	// DoubleBackspaceMS：打字根時，這段時間（毫秒）內連按兩次 Backspace 清掉整個碼。0 是關閉（預設，缺欄位時也是），
++	// 其他只接受 DoubleBackspaceChoices。速成最多留一碼，不適用。只有靈犀字根讀寫這一欄。
++	DoubleBackspaceMS int `json:"double_backspace_ms,omitempty"`
+ 	// AllSymbolsHalfwidth：「標點寬度」選「所有符號鍵打半形」（#282）：注音模式所有排列有全形標點的鍵（含未按 Shift 的
+ 	// [ ] ' \）都打鍵帽上的半形字元，全形標點用 Ctrl＋符號（這時 Ctrl＋標點固定開啟，標準注音的「不打聲調也能選字」暫停）。
+ 	// 只在 ShiftSymbolHalfwidth 也是 true 時成立：舊版只認得那一個欄位，讀到的是最接近的「Shift＋符號打半形」；
+@@ -339,6 +342,24 @@ var ShiftTapChoices = []int{200, 300, 400, 500, 600}
+ 
+ const DefaultShiftTapMS = 300
+ 
++// DoubleBackspaceChoices 是「連按兩次 Backspace」可選的間隔（毫秒），另外可以關閉。
++var DoubleBackspaceChoices = []int{100, 130, 150, 170, 200}
++
++// doubleBackspaceDescription：Windows 的外殼在沒有組字時不把 Backspace 交給引擎，多按的引擎收不掉。
++func doubleBackspaceDescription(goos string) string {
++	if goos == "windows" {
++		return "打錯時連按兩下就清掉整個碼，多按會刪到前面的字；速成不適用。"
++	}
++	return "打錯時連按兩下就清掉整個碼；速成不適用，按 Esc 一樣能清除。"
++}
++
++func (s Settings) doubleBackspace() string {
++	if s.DoubleBackspaceMS == 0 {
++		return "off"
++	}
++	return strconv.Itoa(s.DoubleBackspaceMS)
++}
++
+ // ShiftTapMillis 是引擎回報給外殼的單按時限（毫秒）；值不在選單裡（零值的 Settings）時是預設的 300。
+ func (s Settings) ShiftTapMillis() int {
+ 	if slices.Contains(ShiftTapChoices, s.ShiftTapMS) {
+@@ -443,6 +464,14 @@ func (s *Settings) UnmarshalJSON(b []byte) error {
+ 	}
+ 	if product.Zigen {
+ 		boolean("dayi_address", &s.DayiAddress)
++		if raw, ok := take("double_backspace_ms"); ok {
++			var ms int
++			if json.Unmarshal(raw, &ms) == nil && (ms == 0 || slices.Contains(DoubleBackspaceChoices, ms)) {
++				s.DoubleBackspaceMS = ms
++			} else {
++				kept["double_backspace_ms"] = raw
++			}
++		}
+ 	} else {
+ 		boolean("halfwidth_backslash", &s.HalfwidthBackslash)
+ 		boolean("halfwidth_underscore", &s.HalfwidthUnderscore)
+@@ -563,6 +592,9 @@ func (s Settings) MarshalJSON() ([]byte, error) {
+ 		if err := typed("dayi_address", s.DayiAddress); err != nil {
+ 			return nil, err
+ 		}
++		if err := typed("double_backspace_ms", s.DoubleBackspaceMS); err != nil {
++			return nil, err
++		}
+ 	} else {
+ 		if err := typed("halfwidth_backslash", s.HalfwidthBackslash); err != nil {
+ 			return nil, err
+@@ -624,7 +656,7 @@ func (s Settings) notes() []string {
+ 	if s.extra != "" {
+ 		_ = json.Unmarshal([]byte(s.extra), &kept)
+ 	}
+-	for _, key := range []string{"selection", "punctuation", "document_context", "mixed_input", "english_autocomplete", "left_shift", "esc_clear", "space_selects", "candidate_cursor", "advance_after_select", "chinese_completion", "auto_candidates", "right_accepts_rewrite", "candidate_layout", "candidate_size", "candidate_rows", "emoji_shortcut", "emoji_equals_first", "keyboard_layout", "selection_keys", "toggle_key", "shift_tap_ms", "mode_memory", "start_mode", "output_simplified", "simplified_hotkey", "ctrl_punctuation", "shift_symbol_halfwidth", "all_symbols_halfwidth", "halfwidth_backslash", "halfwidth_underscore", "halfwidth_double_quote", "cjk_latin_space", "cjk_digit_space", "zhuyin_error_hint", "personal_learning", "caps_lock_english", "caps_lock_off_on_zhuyin", "mode_switch_hint", "toneless", "dayi_address"} {
++	for _, key := range []string{"selection", "punctuation", "document_context", "mixed_input", "english_autocomplete", "left_shift", "esc_clear", "space_selects", "candidate_cursor", "advance_after_select", "chinese_completion", "auto_candidates", "right_accepts_rewrite", "candidate_layout", "candidate_size", "candidate_rows", "emoji_shortcut", "emoji_equals_first", "keyboard_layout", "selection_keys", "toggle_key", "shift_tap_ms", "mode_memory", "start_mode", "output_simplified", "simplified_hotkey", "ctrl_punctuation", "shift_symbol_halfwidth", "all_symbols_halfwidth", "halfwidth_backslash", "halfwidth_underscore", "halfwidth_double_quote", "cjk_latin_space", "cjk_digit_space", "zhuyin_error_hint", "personal_learning", "caps_lock_english", "caps_lock_off_on_zhuyin", "mode_switch_hint", "toneless", "dayi_address", "double_backspace_ms"} {
+ 		if raw, ok := kept[key]; ok {
+ 			out = append(out, fmt.Sprintf("%s：本版不認得 %s，暫用預設值，存檔時保留原值", strings.ReplaceAll(key, "_", "-"), raw))
+ 			delete(kept, key)
+@@ -844,6 +876,12 @@ func (s Settings) valueLabels(key string) map[string]string {
+ 		return map[string]string{"off": "全形標點", "on": "Shift＋符號打半形", "all": "所有符號鍵打半形"}
+ 	case "dayi-keys":
+ 		return map[string]string{"punctuation": "標點", "address": "地址"}
++	case "double-backspace":
++		out := map[string]string{"off": "關閉"}
++		for _, ms := range DoubleBackspaceChoices {
++			out[strconv.Itoa(ms)] = strconv.FormatFloat(float64(ms)/1000, 'f', -1, 64) + " 秒內"
++		}
++		return out
+ 	case "cjk-latin-space": // #365
+ 		return map[string]string{"off": "關閉", "on": "中英文之間", "all": "中英文與數字之間"}
+ 	case "candidate-size": // #396
+@@ -1128,6 +1166,12 @@ func specsOn(goos string) []spec {
+ 				}
+ 				return "punctuation"
+ 			}})
++		eraseValues := []string{"off"}
++		for _, ms := range DoubleBackspaceChoices {
++			eraseValues = append(eraseValues, strconv.Itoa(ms))
++		}
++		out = append(out, spec{"double-backspace", "連按兩次 Backspace 清除字根", doubleBackspaceDescription(goos), "off", eraseValues,
++			func(s Settings) string { return s.doubleBackspace() }})
+ 	}
+ 	for _, p := range fuzzy.Pairs() {
+ 		out = append(out, spec{"fuzzy-" + p.ID(), "模糊音 " + p.Symbols(), "把近音的字也列進候選，原音排在前面。", DefaultFuzzy, []string{"off", "select", "auto"},
+@@ -1663,6 +1707,9 @@ func (s *Settings) set(key, value string) error {
+ 	case "dayi-keys":
+ 		s.DayiAddress = value == "address"
+ 		s.forget("dayi_address")
++	case "double-backspace":
++		s.DoubleBackspaceMS, _ = strconv.Atoi(value) // off 是 0，其他已核對過是選單裡的值
++		s.forget("double_backspace_ms")
+ 	case "cjk-latin-space":
+ 		// off：不補；on：中英文之間（#273）；all：中英文與數字之間（#365）。
+ 		s.CJKLatinSpace = value != "off"
+diff --git a/internal/settings/zigen_test.go b/internal/settings/zigen_test.go
+index e39fcf3..f437d43 100644
+--- a/internal/settings/zigen_test.go
++++ b/internal/settings/zigen_test.go
+@@ -4,6 +4,7 @@ package settings
+ 
+ import (
+ 	"errors"
++	"os"
+ 	"path/filepath"
+ 	"strings"
+ 	"testing"
+@@ -24,7 +25,7 @@ func TestZigenItems(t *testing.T) {
+ 			t.Errorf("Keys 還有 %s", key)
+ 		}
+ 	}
+-	for goos, want := range map[string]int{"linux": 35, "windows": 36, "darwin": 36} {
++	for goos, want := range map[string]int{"linux": 36, "windows": 37, "darwin": 37} {
+ 		items := s.itemsOn(goos)
+ 		if len(items) != want {
+ 			t.Errorf("%s 有 %d 項，應為 %d", goos, len(items), want)
+@@ -139,3 +140,54 @@ func TestZigenEveryItemCanBeSaved(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// 連按兩次 Backspace：預設關閉，只收選單裡的間隔。舊檔的怪值原樣留著。
++func TestZigenDoubleBackspace(t *testing.T) {
++	if v, _ := Default().Value("double-backspace"); v != "off" {
++		t.Fatalf("預設 %q", v)
++	}
++	for _, goos := range helpGOOS {
++		for _, it := range Default().itemsOn(goos) {
++			if it.Key == "double-backspace" && strings.Contains(it.Description, "多按會刪到前面的字") != (goos == "windows") {
++				t.Errorf("%s 的說明 %q", goos, it.Description)
++			}
++		}
++	}
++	path := filepath.Join(t.TempDir(), FileName)
++	for value, ms := range map[string]int{"100": 100, "130": 130, "150": 150, "170": 170, "200": 200, "off": 0} {
++		s := Default()
++		if err := s.Set("double-backspace", value); err != nil {
++			t.Fatal(err)
++		}
++		if err := Save(path, s); err != nil {
++			t.Fatal(err)
++		}
++		back, err := Load(path)
++		if v, _ := back.Value("double-backspace"); err != nil || v != value || back.DoubleBackspaceMS != ms {
++			t.Errorf("存 %s 讀回 %s（%d 毫秒）%v", value, v, back.DoubleBackspaceMS, err)
++		}
++	}
++	for _, bad := range []string{"250", "300", `"200"`, "-1", "null", "true"} {
++		if err := os.WriteFile(path, []byte(`{"schema":2,"double_backspace_ms":`+bad+`}`), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		s, err := Load(path)
++		if err != nil || s.DoubleBackspaceMS != 0 {
++			t.Fatalf("%s：%d %v", bad, s.DoubleBackspaceMS, err)
++		}
++		if bad == "null" {
++			continue // JSON 的 null 等於沒有設定
++		}
++		if err := Save(path, s); err != nil {
++			t.Fatal(err)
++		}
++		if b, _ := os.ReadFile(path); !strings.Contains(string(b), `"double_backspace_ms": `+bad) {
++			t.Errorf("沒有保留 %s：%s", bad, b)
++		}
++	}
++	s := Default()
++	var se *SetError
++	if err := s.Set("double-backspace", "250"); !errors.As(err, &se) || se.Code != CodeInvalidValue {
++		t.Errorf("250：%v", err)
++	}
++}
+diff --git a/platforms/settings/README.md b/platforms/settings/README.md
+index 3bfdb78..0245198 100644
+--- a/platforms/settings/README.md
++++ b/platforms/settings/README.md
+@@ -196,6 +196,7 @@ UI 測試隨 `test_settings_ui.py --product zigen` 執行：`test/input-methods.
+ | Shift＋英文字母 | 全部 | 有 | 有 | 逐字送出的沒有組字可以留，「留在組字內」等於直接打大寫 |
+ | Shift＋空白 | 全部；「開單字候選」只有速成 | 有；沒有「開單字候選」 | 同行列 | 逐字送出的沒有一段組字可以重選 |
+ | 自動加空格 | 主要是速成 | 很少用到 | 很少用到 | `output.c` 的 `zc_space_commit` 只看同一次送出的字；逐字送出的只有打完碼直接接英文字母時才有兩種字 |
++| 連按兩次 Backspace 清除字根 | 速成以外 | 有 | 有 | `cangjie.c` 的 `erase`；速成最多留一碼，不用清 |
+ | 候選窗的空白鍵 | 速成按 ↓ 的候選窗；全部的 Emoji 與符號選單 | Emoji 與符號選單 | 沒有 | 打碼時的空白由 `cangjie.c` 處理：送出、開始選字或翻頁。大易的空白是第一個選字鍵，兩個選單裡也一樣（`session.c` 的 `menu_key`） |
+ | 候選方向鍵 | 速成選字；全部的英文補字選單 | 英文補字選單 | 英文補字選單 | 逐字送出的方向鍵在 `cangjie.c` 直接移動候選 |
+ | 依前文選字 | 速成選字、逐字輸入的猜測與補全 | 猜測與補全 | 猜測與補全 | 只用已確認的前文，同碼候選順序固定 |
+diff --git a/platforms/settings/test/product_page_test.py b/platforms/settings/test/product_page_test.py
+index b9eef64..4b9d6db 100644
+--- a/platforms/settings/test/product_page_test.py
++++ b/platforms/settings/test/product_page_test.py
+@@ -146,7 +146,7 @@ class ProductTests:
+         groups = self.js("""Array.from(document.querySelectorAll('#page-candidates .card')).map((card) =>
+           [card.previousElementSibling.textContent, Array.from(card.querySelectorAll('.label')).map((n) => n.textContent)])""")
+         self.assertEqual([(title, set(labels) - {"候選字大小"}) for title, labels in groups], [
+-            ("全部輸入法", {"選字排列", "每頁候選數", "打錯字根時提示", "依前文選字", "顯示中文補全提示", "記住常用詞", "候選窗的空白鍵", "候選方向鍵"}),
++            ("全部輸入法", {"選字排列", "每頁候選數", "打錯字根時提示", "依前文選字", "顯示中文補全提示", "記住常用詞", "連按兩次 Backspace 清除字根", "候選窗的空白鍵", "候選方向鍵"}),
+             ("倉頡、速成", {"選字鍵"}),
+             ("只有速成", {"空白鍵選字", "修改字詞的位置", "選字後游標移到下一個字", "按 Esc 清除整段組字",
+                       "組字時的 Tab", "組字時的 ↑", "候選窗的 Tab", "候選窗的 Enter"})])
+diff --git a/platforms/settings/ui/input-controls.js b/platforms/settings/ui/input-controls.js
+index ebc0ba6..d40182a 100644
+--- a/platforms/settings/ui/input-controls.js
++++ b/platforms/settings/ui/input-controls.js
+@@ -5,7 +5,7 @@
+   window.ZcInputControls = function ({ h, labels, candidates, resume }) {
+     const segmented = new Set(['toggle-key', 'mode-memory', 'start-mode', 'selection', 'candidate-cursor',
+       'candidate-layout', 'candidate-rows', 'candidate-size', 'style-page-size', 'dayi-keys']);
+-    const dropdown = new Set(['keyboard-layout', 'selection-keys', 'shift-symbol-halfwidth', 'cjk-latin-space']);
++    const dropdown = new Set(['keyboard-layout', 'selection-keys', 'shift-symbol-halfwidth', 'cjk-latin-space', 'double-backspace']);
+     const label = (item, value) => item.value_labels?.[value] || labels[value] || value;
+     let lastTap = null;
+     let fullPage = false;
+diff --git a/platforms/settings/ui/product.js b/platforms/settings/ui/product.js
+index dffc517..fc9b91a 100644
+--- a/platforms/settings/ui/product.js
++++ b/platforms/settings/ui/product.js
+@@ -36,7 +36,7 @@
+     // 「選字」頁依適用的輸入法分組（#463；對照表與依據見 README）：速成以外的都一次送出一個字，沒有留在組字區、
+     // 可以回頭修改的字，跟修改字詞有關的只有速成用得到。
+     candidateGroups: [
+-      { title: '全部輸入法', keys: ['candidate-layout', 'candidate-size', 'style-page-size', 'zhuyin-error-hint', 'document-context', 'chinese-completion', 'personal-learning', 'style-candidate-space', 'style-candidate-navigation'] },
++      { title: '全部輸入法', keys: ['candidate-layout', 'candidate-size', 'style-page-size', 'zhuyin-error-hint', 'document-context', 'chinese-completion', 'personal-learning', 'double-backspace', 'style-candidate-space', 'style-candidate-navigation'] },
+       { title: '倉頡、速成', keys: ['selection-keys'] },
+       { title: '只有速成', keys: ['space-selects', 'candidate-cursor', 'advance-after-select', 'esc-clear', 'style-tab', 'style-up', 'style-candidate-tab', 'style-candidate-enter'] },
+     ],
